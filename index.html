@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Star Rocket — a tiny browser game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070b1a; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "DejaVu Sans", system-ui, sans-serif; }
+  #wrap { position: relative; width: min(100vw, calc(100vh * 0.6667)); height: min(100vh, calc(100vw * 1.5)); }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; background: #070b1a; }
+  #hint { position: absolute; left: 0; right: 0; bottom: 6px; text-align: center; color: #8ea0c9; font-size: 12px; pointer-events: none; letter-spacing: 0.04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="720"></canvas>
+  <div id="hint">← → / A D to fly &nbsp;·&nbsp; collect stars, dodge rocks &nbsp;·&nbsp; Space to start</div>
+</div>
+<script>
+"use strict";
+/* Star Rocket — an original tiny browser game, written from scratch.
+   Fly the rocket, dodge the asteroids, grab the stars. 3 lives.
+   Score: +50 per star, +1 per asteroid dodged. Speed rises with score. */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 480, H = 720;
+
+// ---------- state ----------
+let state = "title"; // title | playing | over
+let score = 0, lives = 3, level = 1, best = 0;
+let elapsed = 0, spawnTimer = 0, starTimer = 0, invuln = 0, shake = 0;
+let asteroids = [], stars = [], particles = [], floaters = [];
+let keys = {};
+let rocket = { x: W / 2, y: H - 110, vx: 0, tilt: 0 };
+let trail = [];
+
+try { best = +(localStorage.getItem("star-rocket-best") || 0); } catch (e) { best = 0; }
+
+function saveBest() {
+  if (score > best) { best = score; try { localStorage.setItem("star-rocket-best", String(best)); } catch (e) {} }
+}
+
+// ---------- helpers ----------
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+// Tiny synth blips (created lazily on first user gesture so browsers allow it).
+let audio = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* sound is optional */ }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < (n || 12); i++) {
+    const a = Math.random() * Math.PI * 2, s = rand(40, 220);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.3, 0.8), max: 0.8, color, r: rand(2, 4.5) });
+  }
+}
+function floater(x, y, text, color) {
+  floaters.push({ x, y, text, color: color || "#ffd75e", life: 1 });
+}
+
+// ---------- spawning ----------
+function spawnAsteroid() {
+  const r = rand(14, 34);
+  asteroids.push({
+    x: rand(r + 6, W - r - 6), y: -r - 10, r,
+    vy: rand(120, 190) * (1 + (level - 1) * 0.16),
+    vx: rand(-35, 35), rot: rand(0, Math.PI * 2), vr: rand(-1.6, 1.6),
+    jag: Array.from({ length: 9 }, () => rand(0.78, 1.18))
+  });
+}
+function spawnStar() {
+  stars.push({ x: rand(22, W - 22), y: -20, vy: rand(90, 140), rot: rand(0, Math.PI * 2), vr: rand(1, 2.4) });
+}
+
+// ---------- flow ----------
+function startGame() {
+  state = "playing"; score = 0; lives = 3; level = 1;
+  elapsed = 0; spawnTimer = 0.4; starTimer = 1.2; invuln = 0;
+  asteroids = []; stars = []; particles = []; floaters = []; trail = [];
+  rocket.x = W / 2; rocket.vx = 0;
+  beep(520, 0.12, "square", 0.05);
+}
+function gameOver() {
+  state = "over"; saveBest();
+  burst(rocket.x, rocket.y, "#ff9d5c", 26);
+  shake = 14; beep(140, 0.5, "sawtooth", 0.09);
+}
+function hitRocket(a) {
+  lives--; invuln = 1.6; shake = 10;
+  burst(rocket.x, rocket.y, "#ff6b6b", 18);
+  beep(180, 0.25, "sawtooth", 0.09);
+  if (lives <= 0) gameOver();
+}
+
+// ---------- update ----------
+function update(dt) {
+  elapsed += dt;
+  level = 1 + Math.floor(score / 250);
+
+  // rocket steering
+  const speed = 340;
+  let dir = 0;
+  if (keys["ArrowLeft"] || keys["a"] || keys["A"]) dir -= 1;
+  if (keys["ArrowRight"] || keys["d"] || keys["D"]) dir += 1;
+  rocket.vx += dir * 2600 * dt;
+  rocket.vx *= Math.pow(0.0015, dt); // smooth damping
+  rocket.vx = clamp(rocket.vx, -speed, speed);
+  rocket.x = clamp(rocket.x + rocket.vx * dt, 26, W - 26);
+  rocket.tilt = clamp(rocket.vx / speed, -1, 1) * 0.35;
+  if (invuln > 0) invuln -= dt;
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+
+  // engine trail
+  trail.push({ x: rocket.x + rand(-3, 3), y: rocket.y + 26, life: 0.35 });
+  if (trail.length > 26) trail.shift();
+  for (const t of trail) t.life -= dt;
+  trail = trail.filter(t => t.life > 0);
+
+  // spawn
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) { spawnAsteroid(); spawnTimer = rand(0.55, 1.05) / (1 + (level - 1) * 0.14); }
+  starTimer -= dt;
+  if (starTimer <= 0) { spawnStar(); starTimer = rand(1.4, 2.6); }
+
+  // asteroids
+  for (const a of asteroids) {
+    a.y += a.vy * dt; a.x += a.vx * dt; a.rot += a.vr * dt;
+    if (a.x < a.r) { a.x = a.r; a.vx = Math.abs(a.vx); }
+    if (a.x > W - a.r) { a.x = W - a.r; a.vx = -Math.abs(a.vx); }
+    if (a.y - a.r > H && !a.counted) { a.counted = true; score += 1; floater(a.x, H - 30, "+1", "#9db8ff"); }
+  }
+  asteroids = asteroids.filter(a => a.y - a.r <= H + 40);
+
+  // stars
+  for (const s of stars) { s.y += s.vy * dt; s.rot += s.vr * dt; }
+  stars = stars.filter(s => s.y < H + 30);
+
+  // collisions
+  if (invuln <= 0) {
+    for (const a of asteroids) {
+      const dx = a.x - rocket.x, dy = a.y - rocket.y;
+      if (dx * dx + dy * dy < (a.r + 15) * (a.r + 15)) { hitRocket(a); break; }
+    }
+  }
+  for (const s of stars) {
+    const dx = s.x - rocket.x, dy = s.y - rocket.y;
+    if (dx * dx + dy * dy < 34 * 34) {
+      s.y = H + 999; score += 50;
+      burst(s.x, s.y, "#ffd75e", 10); floater(s.x, s.y - 10, "+50", "#ffd75e");
+      beep(880, 0.12, "sine", 0.07); setTimeout(() => beep(1320, 0.1, "sine", 0.05), 70);
+    }
+  }
+  stars = stars.filter(s => s.y < H + 30);
+
+  // particles + floaters
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const f of floaters) { f.y -= 42 * dt; f.life -= dt * 0.9; }
+  floaters = floaters.filter(f => f.life > 0);
+}
+
+// ---------- drawing ----------
+function drawStarShape(x, y, r, rot) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45, a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    ctx[i === 0 ? "moveTo" : "lineTo"](Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fillStyle = "#ffd75e"; ctx.fill();
+  ctx.strokeStyle = "#ff9d2e"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.restore();
+}
+function drawAsteroid(a) {
+  ctx.save(); ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+  ctx.beginPath();
+  for (let i = 0; i < a.jag.length; i++) {
+    const ang = (i / a.jag.length) * Math.PI * 2, rr = a.r * a.jag[i];
+    ctx[i === 0 ? "moveTo" : "lineTo"](Math.cos(ang) * rr, Math.sin(ang) * rr);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "#8a7f8d"; ctx.fill();
+  ctx.strokeStyle = "#5c5460"; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = "rgba(0,0,0,0.25)";
+  ctx.beginPath(); ctx.arc(-a.r * 0.3, -a.r * 0.2, a.r * 0.28, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(a.r * 0.35, a.r * 0.3, a.r * 0.2, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawRocket() {
+  if (invuln > 0 && Math.floor(elapsed * 14) % 2 === 0) return; // blink while invulnerable
+  ctx.save(); ctx.translate(rocket.x, rocket.y); ctx.rotate(rocket.tilt);
+  // flame
+  const fl = 16 + Math.random() * 14;
+  ctx.beginPath(); ctx.moveTo(-7, 22); ctx.lineTo(0, 22 + fl); ctx.lineTo(7, 22); ctx.closePath();
+  ctx.fillStyle = "#ff9d2e"; ctx.fill();
+  // body
+  ctx.beginPath(); ctx.moveTo(0, -30); ctx.quadraticCurveTo(13, -8, 12, 12); ctx.lineTo(12, 20); ctx.lineTo(-12, 20); ctx.lineTo(-12, 12); ctx.quadraticCurveTo(-13, -8, 0, -30);
+  ctx.closePath(); ctx.fillStyle = "#f2f5ff"; ctx.fill(); ctx.strokeStyle = "#3b4a6b"; ctx.lineWidth = 2; ctx.stroke();
+  // window
+  ctx.beginPath(); ctx.arc(0, -6, 6.5, 0, Math.PI * 2); ctx.fillStyle = "#7fd4ff"; ctx.fill(); ctx.strokeStyle = "#3b4a6b"; ctx.stroke();
+  // fins
+  ctx.fillStyle = "#ff5d5d";
+  ctx.beginPath(); ctx.moveTo(-12, 8); ctx.lineTo(-22, 24); ctx.lineTo(-12, 22); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(12, 8); ctx.lineTo(22, 24); ctx.lineTo(12, 22); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a1030"); g.addColorStop(0.6, "#0d1538"); g.addColorStop(1, "#160a2e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // starfield (deterministic pseudo-random dots)
+  ctx.fillStyle = "#ffffff";
+  for (let i = 0; i < 70; i++) {
+    const sx = (i * 137.5) % W, sy = ((i * 89.3) % H + elapsed * (12 + (i % 5) * 6)) % H;
+    ctx.globalAlpha = 0.25 + ((i * 7) % 10) / 16;
+    ctx.fillRect(sx, sy, i % 3 === 0 ? 2 : 1.4, i % 3 === 0 ? 2 : 1.4);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  ctx.fillStyle = "rgba(5,8,20,0.55)"; ctx.fillRect(0, 0, W, 54);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 22px 'DejaVu Sans', sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("SCORE " + score, 14, 34);
+  ctx.textAlign = "right"; ctx.fillStyle = "#9db8ff"; ctx.font = "16px 'DejaVu Sans', sans-serif";
+  ctx.fillText("BEST " + best, W - 14, 22);
+  ctx.fillText("LEVEL " + level, W - 14, 42);
+  // lives as hearts
+  for (let i = 0; i < 3; i++) {
+    const x = 20 + i * 26, y = 66;
+    ctx.fillStyle = i < lives ? "#ff5d7a" : "rgba(255,93,122,0.22)";
+    ctx.beginPath(); ctx.arc(x - 5, y, 6, 0, Math.PI * 2); ctx.arc(x + 5, y, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x - 10, y + 2); ctx.lineTo(x, y + 12); ctx.lineTo(x + 10, y + 2); ctx.closePath(); ctx.fill();
+  }
+  ctx.textAlign = "left";
+}
+function drawTitle() {
+  ctx.fillStyle = "rgba(5,8,20,0.62)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd75e"; ctx.font = "bold 52px 'DejaVu Sans', sans-serif";
+  ctx.fillText("STAR", W / 2, H / 2 - 90);
+  ctx.fillText("ROCKET", W / 2, H / 2 - 32);
+  ctx.fillStyle = "#fff"; ctx.font = "17px 'DejaVu Sans', sans-serif";
+  ctx.fillText("Dodge the rocks. Grab the stars.", W / 2, H / 2 + 12);
+  ctx.fillStyle = "#9db8ff"; ctx.font = "15px 'DejaVu Sans', sans-serif";
+  ctx.fillText("← → or A / D to fly · 3 lives", W / 2, H / 2 + 44);
+  ctx.fillStyle = "#ffd75e"; ctx.font = "bold 20px 'DejaVu Sans', sans-serif";
+  const blink = Math.floor(elapsed * 2) % 2 === 0;
+  if (blink) ctx.fillText("PRESS SPACE / TAP TO START", W / 2, H / 2 + 96);
+  if (best > 0) { ctx.fillStyle = "#8ea0c9"; ctx.font = "15px 'DejaVu Sans', sans-serif"; ctx.fillText("Best score: " + best, W / 2, H / 2 + 132); }
+}
+function drawOver() {
+  ctx.fillStyle = "rgba(20,4,10,0.66)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff6b6b"; ctx.font = "bold 44px 'DejaVu Sans', sans-serif";
+  ctx.fillText("GAME OVER", W / 2, H / 2 - 70);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 26px 'DejaVu Sans', sans-serif";
+  ctx.fillText("Score: " + score, W / 2, H / 2 - 18);
+  ctx.fillStyle = "#ffd75e"; ctx.font = "18px 'DejaVu Sans', sans-serif";
+  ctx.fillText(score >= best && score > 0 ? "NEW BEST!" : "Best: " + best, W / 2, H / 2 + 18);
+  ctx.fillStyle = "#9db8ff"; ctx.font = "16px 'DejaVu Sans', sans-serif";
+  const blink = Math.floor(elapsed * 2) % 2 === 0;
+  if (blink) ctx.fillText("Press Space / tap to fly again", W / 2, H / 2 + 64);
+}
+function render() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake) * 0.5, rand(-shake, shake) * 0.5);
+  drawBackground();
+  for (const t of trail) { ctx.globalAlpha = t.life / 0.35 * 0.7; ctx.fillStyle = "#ff9d2e"; ctx.beginPath(); ctx.arc(t.x, t.y, 3.5, 0, Math.PI * 2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  for (const s of stars) drawStarShape(s.x, s.y, 13, s.rot);
+  for (const a of asteroids) drawAsteroid(a);
+  for (const p of particles) { ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  if (state !== "title") drawRocket();
+  for (const f of floaters) { ctx.globalAlpha = Math.max(0, f.life); ctx.fillStyle = f.color; ctx.font = "bold 16px 'DejaVu Sans', sans-serif"; ctx.textAlign = "center"; ctx.fillText(f.text, f.x, f.y); }
+  ctx.globalAlpha = 1;
+  if (state !== "title") drawHUD();
+  if (state === "title") drawTitle();
+  if (state === "over") drawOver();
+  ctx.restore();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (state === "playing") update(dt);
+  else elapsed += dt;
+  render();
+  requestAnimationFrame(frame);
+}
+
+// ---------- input ----------
+window.addEventListener("keydown", e => {
+  keys[e.key] = true;
+  if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (state !== "playing") startGame(); }
+  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) e.preventDefault();
+});
+window.addEventListener("keyup", e => { keys[e.key] = false; });
+let dragX = null;
+canvas.addEventListener("pointerdown", e => {
+  if (state !== "playing") { startGame(); return; }
+  dragX = e.clientX;
+});
+canvas.addEventListener("pointermove", e => {
+  if (dragX === null || state !== "playing") return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width * W;
+  rocket.x = clamp(x, 26, W - 26);
+});
+canvas.addEventListener("pointerup", () => { dragX = null; });
+
+// Exposed for the demo/autopilot driver used in the bounty video recording.
+window.__starRocket = {
+  get state() { return state; },
+  get score() { return score; },
+  get lives() { return lives; },
+  get level() { return level; },
+  get rocketX() { return rocket.x; },
+  get width() { return W; },
+  get asteroids() { return asteroids.map(a => ({ x: a.x, y: a.y, r: a.r })); },
+  get stars() { return stars.map(s => ({ x: s.x, y: s.y })); },
+  start: startGame
+};
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
